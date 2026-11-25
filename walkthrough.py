@@ -6,8 +6,8 @@ Every reply is appended to results/replies/ticket_N.jsonl with the provider, mod
 articles it read, because Claude replies can vary between runs and the blog quotes the saved ones.
 
 Usage:
-  python walkthrough.py 3 45 7                          # expert-written ticket numbers
-  python walkthrough.py 45 --setups vector hybrid --replies
+  python walkthrough.py 113 139 25                      # expert-written ticket numbers
+  python walkthrough.py 113 --setups vector vector_rerank --replies
 """
 import argparse
 import json

@@ -24,7 +24,7 @@ cp .env.example .env          # then put your MONGODB_URI in .env
 
 python load_data.py           # load 6,221 articles and build both indexes
 python evaluate.py            # score every setup on 400 real and simulated tickets, 3 runs
-python walkthrough.py 3 45 7  # show tickets going through each setup
+python walkthrough.py 113 139 25  # show tickets going through each setup
 ```
 
 Every script loads `.env` at startup. `.env` is git-ignored. A variable already exported in your shell overrides the one in `.env`. Get `MONGODB_URI` from Atlas: **Connect** > **Drivers** > **Python**, with your database user's password filled in, in single quotes.
