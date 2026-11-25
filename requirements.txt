@@ -1,0 +1,5 @@
+pymongo>=4.10
+datasets>=2.19
+openai>=1.40
+anthropic>=0.125
+python-dotenv>=1.0
