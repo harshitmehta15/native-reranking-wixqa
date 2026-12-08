@@ -8,7 +8,7 @@ It runs on [WixQA](https://huggingface.co/datasets/Wix/WixQA) out of the box: 6,
 
 ## What you need
 
-* A MongoDB Atlas cluster on MongoDB 9.0 or later, M10 or larger. `rerank-3` is in Preview and needs a dedicated cluster; on a Free or Flex cluster, add `--model rerank-2.5`.
+* A MongoDB Atlas cluster on MongoDB 9.0 or later, M10 or larger. `rerank-3` is in Preview and needs a dedicated cluster. On a Free or Flex cluster, add `--model rerank-2.5`.
 * Native Reranking turned on in **Project Settings**.
 * Python 3.9 or later.
 * An Anthropic or OpenAI API key, only for the chatbot replies. Loading data and running `evaluate.py` don't call an LLM.
@@ -57,8 +57,7 @@ python evaluate.py --runs 3 --warmup 10
 mkdir results_k50 && cp results/weights.json results_k50/
 python evaluate.py --k 50 --runs 1 --warmup 10 --out results_k50
 
-python walkthrough.py 139 113 25 182 --replies
-python walkthrough.py 66 --replies --setups keyword keyword_rerank vector vector_rerank hybrid hybrid_rerank hybrid_equal hybrid_equal_rerank
+python walkthrough.py 139 25 105 --replies
 ```
 
 | Step | Time | `$rerank` calls | Rerank tokens |
@@ -66,11 +65,11 @@ python walkthrough.py 66 --replies --setups keyword keyword_rerank vector vector
 | Hybrid weight tuning (2,800 hybrid queries, no `$rerank`) | ~12 min | 0 | 0 |
 | k=20, 3 runs × 400 tickets × 8 setups | ~53 min | 4,840 | ~63M |
 | k=50, 1 run | ~25 min | ~1,650 | ~53M |
-| Walkthrough | ~2 min | ~30 | <1M |
+| Walkthrough (3 tickets) | ~1 min | 9 | <1M |
 
-Token counts are measured, not estimated: `explain` with `executionStats` reports `totalTokens` for each `$rerank` stage, and it came in about 20% below the characters ÷ 4 estimate that `evaluate.py` prints. Every Atlas organization gets 200M free rerank tokens, once, so a full reproduction uses most of them. Embedding the articles with Automated Embedding is billed separately, with its own 200M free tokens per model.
+Token counts are characters ÷ 4 estimates (what `evaluate.py` prints), corrected by a measurement: `explain` with `executionStats` reports `totalTokens` for each `$rerank` stage, and on 10 vector + `$rerank` queries it came in about 20% below the estimate. Every Atlas organization gets 200M free rerank tokens, once, so a full reproduction uses most of them. Embedding the articles with Automated Embedding is billed separately, at $0.12 per million tokens for `voyage-4-large`, with its own 200M free tokens per model.
 
-**Rate limit at 50 candidates.** At k=50 each reranked query reads about 33,000 tokens, and the run hits `rerank-3`'s limit of 2,000,000 tokens per minute (HTTP 429). Wait a minute and rerun the same command: finished tickets are saved, so it resumes where it stopped. Add `--warmup 0` on resumes so the warm-up doesn't spend tokens again.
+**Rate limit at 50 candidates.** At k=50 each reranked query reads about 33,000 tokens. The docs list 4,000,000 tokens per minute for `rerank-3`, but this project got HTTP 429 at 2,000,000 tokens per minute, the limit the error message reported for it. Limits depend on your usage tier, so check yours on the [Native Reranking rate limits](https://www.mongodb.com/docs/vector-search/query/native-reranking/managing/) page and in the Atlas UI. If you hit the limit, wait a minute and rerun the same command: finished tickets are saved, so it resumes where it stopped. Add `--warmup 0` on resumes so the warm-up doesn't spend tokens again.
 
 **Expected results**
 
@@ -91,7 +90,7 @@ Expert-written tickets (200), k=20, mean of 3 runs:
 | Hybrid | 0.941 | 0.756 | 0.629 | 0.661 |
 | Hybrid + `$rerank` | 0.941 | 0.881 | 0.770 | 0.786 |
 
-Vector search isn't perfectly deterministic, so expect small differences. The three runs never differed by more than 0.01 on any metric. `$rerank` added about 265 ms at p50 and 490 ms at p95. The walkthrough tickets above are the ones the blog uses: 139 (the main before and after), 25 (where `$rerank` made it worse) and 66 (where hybrid search recovered an article vector search missed).
+Vector search isn't perfectly deterministic, so expect small differences. The three runs never differed by more than 0.008 on any metric. `$rerank` added about 265 ms at p50 and 490 ms at p95. The walkthrough tickets above are the ones the blog uses: 139 (the main before and after), 25 (where `$rerank` made it worse) and 105 (a paraphrase: keyword search misses the article, vector search finds it).
 
 ## Use your own data
 
@@ -133,7 +132,7 @@ Things to know:
 * **How many tickets.** A few hundred tickets with known answers gives stable averages. Start with `--sample 20 --runs 1` to check that ids match before you spend rerank tokens: if Recall@20 is 0 everywhere, your `article_ids` don't match your article `id`s.
 * **Cost.** Each ticket runs four `$rerank` setups per run. Rerank tokens per query are roughly the question's tokens × candidates plus the tokens of every candidate article, so long articles cost more. `evaluate.py` prints an estimate per setup.
 * **`load_data.py` won't overwrite a collection that has documents.** Add `--replace` to delete them and load again.
-* **Already have a collection?** Set `MONGODB_DB` and `MONGODB_COLLECTION` to it and skip `load_data.py`. Your documents need `title` and `contents` fields and the two indexes from `load_data.py`; if your fields or index names differ, change them in `pipelines.py`.
+* **Already have a collection?** Set `MONGODB_DB` and `MONGODB_COLLECTION` to it and skip `load_data.py`. Your documents need `title` and `contents` fields and the two indexes from `load_data.py`. If your fields or index names differ, change them in `pipelines.py`.
 
 ## Options
 
@@ -152,7 +151,7 @@ Things to know:
 * `rerank_effect.csv`: made better and made worse, split by where the first stage put the first needed article (rank 1, 2–5, 6–k, or not in the pool).
 * `per_ticket.csv`: one row per ticket and run. The run resumes from this file if it's interrupted.
 * `walkthrough_candidates.csv`: tickets that show an effect in every run, for example vector search with the answer at rank 6–20 and `$rerank` moving it into the top 3.
-* `weights.json`: the tuned hybrid weights. If it exists, it's reused; delete it to tune again.
+* `weights.json`: the tuned hybrid weights. If it exists, it's reused. Delete it to tune again.
 * `replies/`: chatbot replies from `walkthrough.py --replies`, one `ticket_<id>.jsonl` per ticket.
 
 ## Chatbot replies
