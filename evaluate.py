@@ -1,9 +1,10 @@
-"""Score every setup on WixQA tickets: retrieval quality, latency and reranking cost.
+"""Score every setup on WixQA or your own tickets: retrieval quality, latency and reranking cost.
 
 How it works:
   1. Tune the hybrid weights first, so $rerank is compared against tuned fusion, not default settings.
-     The weights for the expert-written tickets are chosen on the simulated questions, and the other
-     way round, so no ticket is scored with weights it helped pick.
+     The weights for each set of tickets are chosen on the other sets (for WixQA, the expert-written
+     tickets' weights on the simulated questions, and the other way round), so no ticket is scored
+     with weights it helped pick.
   2. Warm up: run every setup on the first few tickets and throw the results away, so cold caches
      don't land in the latency numbers.
   3. Score every ticket through all setups, --runs times. Each run is a full independent pass with
@@ -20,12 +21,11 @@ Usage:
   python evaluate.py --sample 20 --runs 1             # quick test on 20 tickets per set
   python evaluate.py --k 50 --runs 1 --out results_k50  # rerank 50 candidates instead of 20
   python evaluate.py --sets synthetic --runs 1        # the 6,221 LLM-written questions (large)
+  python evaluate.py --tickets my_tickets.jsonl       # your own tickets (format in data.py)
 """
 import argparse
 import csv
 import json
-import os
-import random
 import statistics
 import time
 from pathlib import Path
@@ -34,10 +34,10 @@ from dotenv import load_dotenv
 
 load_dotenv()  # reads .env; variables already set in the shell take precedence
 
+from data import load_tickets
 from metrics import first_hit, ndcg_at, percentile, recall_at, reciprocal_rank
 from pipelines import LABELS, REFERENCE_SETUPS, SETUPS, build, hybrid
 
-DATASETS = {"expertwritten": "wixqa_expertwritten", "simulated": "wixqa_simulated", "synthetic": "wixqa_synthetic"}
 ALL_SETUPS = SETUPS + REFERENCE_SETUPS
 RERANK_SETUPS = [s for s in ALL_SETUPS if s.endswith("_rerank")]
 METRICS = ["recall20", "recall5", "mrr", "ndcg10"]
@@ -46,19 +46,9 @@ RATIOS = [1.0, 1.05, 1.1, 1.15, 1.2, 1.25, 1.3]  # vector:keyword
 WEIGHT_GRID = [(1.0, r) for r in RATIOS]          # (keyword, vector)
 PRICE_PER_MILLION_TOKENS = {"rerank-3": 0.05, "rerank-3-lite": 0.02, "rerank-2.5": 0.05, "rerank-2.5-lite": 0.02}
 CHARS_PER_TOKEN = 4  # rough estimate. Check real usage on the Native Reranking Usage page in Atlas.
-
-
-def load_tickets(sets, sample=None, seed=7):
-    from datasets import load_dataset
-    tickets = []
-    for name in sets:
-        rows = list(load_dataset("Wix/WixQA", DATASETS[name], split="train"))
-        picked = range(len(rows))
-        if sample:
-            picked = sorted(random.Random(seed).sample(picked, min(sample, len(rows))))
-        tickets += [{"id": f"{name}:{i}", "set": name, "question": rows[i]["question"],
-                     "needed": list(rows[i]["article_ids"])} for i in picked]
-    return tickets
+# WixQA's synthetic questions are written by an LLM from the articles, so they're never used to tune
+# weights, pick walkthrough tickets or split by articles needed. Name a set "synthetic" to get the same.
+SYNTHETIC = "synthetic"
 
 
 def run(kb, pipeline):
@@ -69,19 +59,35 @@ def run(kb, pipeline):
 
 
 def tune_weights(kb, tickets, k):
-    """Pick the (keyword, vector) weights with the best average nDCG@10 for each set."""
-    real = [t for t in tickets if t["set"] in ("expertwritten", "simulated")]
+    """Pick the (keyword, vector) weights with the best average nDCG@10 for each set, tuned on the other sets.
+
+    A set with no other set to tune on is tuned on itself, which flatters hybrid search, so this warns.
+    "default" holds the weights tuned on every set, for sets scored later that weren't loaded now.
+    """
+    tune_on = {t["set"] for t in tickets} - {SYNTHETIC}
     scores = {}
-    for t in real:
-        needed = set(t["needed"])
-        scores[t["id"]] = {w: ndcg_at(run(kb, hybrid(t["question"], k, w))[0], needed) for w in WEIGHT_GRID}
+    for t in tickets:
+        if t["set"] in tune_on:
+            needed = set(t["needed"])
+            scores.setdefault(t["set"], []).append(
+                {w: ndcg_at(run(kb, hybrid(t["question"], k, w))[0], needed) for w in WEIGHT_GRID})
 
     def best(on_sets):
-        rows = [s for tid, s in scores.items() if tid.split(":")[0] in on_sets]
+        rows = [r for s in on_sets for r in scores[s]]
         return max(WEIGHT_GRID, key=lambda w: statistics.mean(r[w] for r in rows))
 
-    return {"expertwritten": best({"simulated"}), "simulated": best({"expertwritten"}),
-            "synthetic": best({"expertwritten", "simulated"})}
+    weights = {"default": best(tune_on)}
+    for s in sorted({t["set"] for t in tickets}):
+        others = tune_on - {s}
+        if not others:
+            print(f"Warning: '{s}' is the only set, so its hybrid weights are tuned on the same tickets they're "
+                  "scored on. That flatters hybrid search. Give some tickets another \"set\" to hold them out.")
+        weights[s] = best(others or tune_on)
+    return weights
+
+
+def weights_for(weights, ticket_set):
+    return weights.get(ticket_set, weights.get("default"))
 
 
 def rerank_tokens(question, ranked, article_chars, k):
@@ -193,11 +199,11 @@ SLOTS = {
 
 
 def walkthrough_candidates(rows, tickets, kb):
-    """Expert-written tickets that pass a slot's test in every run. Run walkthrough.py on the ones you like."""
-    needed = {t["id"]: t["needed"] for t in tickets}
+    """Tickets that pass a slot's test in every run. Run walkthrough.py on the ones you like."""
+    by_id = {t["id"]: t for t in tickets}
     per_ticket = {}
     for r in rows:
-        if r["set"] == "expertwritten":
+        if r["set"] != SYNTHETIC:
             per_ticket.setdefault(r["id"], []).append(r)
     out = []
     for slot, test in SLOTS.items():
@@ -206,9 +212,10 @@ def walkthrough_candidates(rows, tickets, kb):
             runs = sorted(runs, key=lambda r: int(r["run"]))
             if not all(test(r) for r in runs):
                 continue
-            ids = needed[tid]
+            ticket = by_id[tid]
+            ids = ticket["needed"]
             titles = {d["_id"]: d["title"] for d in kb.find({"_id": {"$in": ids}}, {"title": 1})}
-            picked.append({"slot": slot, "ticket": tid.split(":")[1], "question": runs[0]["question"],
+            picked.append({"slot": slot, "set": ticket["set"], "ticket": ticket["ticket"], "question": runs[0]["question"],
                            "question_chars": len(runs[0]["question"]),
                            "needed_titles": " | ".join(titles.get(a, a) for a in ids),
                            **{f"{s} rank": "/".join(r[f"{s}_first_hit"] or "-" for r in runs) for s in ALL_SETUPS}})
@@ -260,7 +267,9 @@ def write_csv(path, rows):
 
 def main(argv=None, kb=None, tickets=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--sets", nargs="+", default=["expertwritten", "simulated"], choices=list(DATASETS))
+    parser.add_argument("--tickets", help="JSON Lines file with your own tickets (default: WixQA; format in data.py)")
+    parser.add_argument("--sets", nargs="+",
+                        help="sets to score (default: expertwritten simulated for WixQA, every set in your file)")
     parser.add_argument("--k", type=int, default=20, help="candidates per setup, and how many $rerank reorders")
     parser.add_argument("--model", default="rerank-3", help="use rerank-2.5 on Free or Flex clusters")
     parser.add_argument("--runs", type=int, default=3, help="independent passes over every ticket and setup")
@@ -270,20 +279,26 @@ def main(argv=None, kb=None, tickets=None):
     args = parser.parse_args(argv)
 
     if kb is None:
-        from pymongo import MongoClient
-        kb = MongoClient(os.environ["MONGODB_URI"])["wixqa"]["kb_articles"]
+        from data import collection
+        kb = collection()
     out = Path(args.out)
     out.mkdir(exist_ok=True)
 
-    # Hybrid weights are always tuned on the real tickets, whichever sets you score.
-    tune_sets = sorted(set(args.sets) | {"expertwritten", "simulated"})
-    all_tickets = tickets if tickets is not None else load_tickets(tune_sets, args.sample)
+    # Hybrid weights are tuned on every set loaded here, whichever sets you score: all the sets in your
+    # file, or for WixQA the expert-written and simulated tickets.
+    if tickets is None:
+        wixqa_sets = None if args.tickets else sorted(set(args.sets or []) | {"expertwritten", "simulated"})
+        tickets = load_tickets(wixqa_sets, args.sample, args.tickets)
+    sets = args.sets or list(dict.fromkeys(t["set"] for t in tickets))
+    missing = [s for s in sets if s not in {t["set"] for t in tickets}]
+    if missing:
+        raise SystemExit(f"No tickets in set {', '.join(missing)}.")
     weights_file = out / "weights.json"
     if weights_file.exists():
         weights = {s: tuple(w) for s, w in json.loads(weights_file.read_text()).items()}
     else:
         print("Tuning hybrid weights...")
-        weights = tune_weights(kb, all_tickets, args.k)
+        weights = tune_weights(kb, tickets, args.k)
         weights_file.write_text(json.dumps(weights, indent=2))
     print("Hybrid weights (keyword, vector):", weights)
 
@@ -291,7 +306,7 @@ def main(argv=None, kb=None, tickets=None):
                      for d in kb.find({}, {"title": 1, "contents": 1})}
 
     # Score every (ticket, run), appending to per_ticket.csv so the run can resume.
-    to_score = [t for t in all_tickets if t["set"] in args.sets]
+    to_score = [t for t in tickets if t["set"] in sets]
     per_ticket = out / "per_ticket.csv"
     done = {}
     if per_ticket.exists():
@@ -301,11 +316,11 @@ def main(argv=None, kb=None, tickets=None):
     if remaining and args.warmup:
         for ticket in to_score[:args.warmup]:
             for setup in ALL_SETUPS:
-                run(kb, build(setup, ticket["question"], args.k, weights[ticket["set"]], args.model))
+                run(kb, build(setup, ticket["question"], args.k, weights_for(weights, ticket["set"]), args.model))
         print(f"Warm-up: dropped {min(args.warmup, len(to_score)) * len(ALL_SETUPS)} queries")
     print(f"Scoring {len(remaining)} ticket runs ({len(done)} already done)")
     for n, (run_no, ticket) in enumerate(remaining, 1):
-        row = score_ticket(kb, ticket, weights[ticket["set"]], args, article_chars, run_no)
+        row = score_ticket(kb, ticket, weights_for(weights, ticket["set"]), args, article_chars, run_no)
         new_file = not per_ticket.exists()
         with open(per_ticket, "a", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=list(row.keys()))
@@ -317,14 +332,13 @@ def main(argv=None, kb=None, tickets=None):
             print(f"  {n}/{len(remaining)}")
 
     rows = [done[(t["id"], n)] for n in range(1, args.runs + 1) for t in to_score]
-    slices = [(s, [r for r in rows if r["set"] == s]) for s in args.sets]
-    real = [r for r in rows if r["set"] != "synthetic"]
-    slices += [("real tickets, one article needed", [r for r in real if r["n_needed"] == "1"]),
-               ("real tickets, several articles needed", [r for r in real if r["n_needed"] != "1"])]
+    slices = [(s, [r for r in rows if r["set"] == s]) for s in sets]
+    real = [r for r in rows if r["set"] != SYNTHETIC]
+    slices += [("one article needed", [r for r in real if r["n_needed"] == "1"]),
+               ("several articles needed", [r for r in real if r["n_needed"] != "1"])]
     summaries = [summarize(group, label, args.model) for label, group in slices if group]
     write_csv(out / "summary.csv", summaries)
-    effects = [rerank_effect(group, label, args.k) for label, group in slices
-               if group and label in ("expertwritten", "simulated")]
+    effects = [rerank_effect(group, label, args.k) for label, group in slices if group and label in sets]
     if effects:
         write_csv(out / "rerank_effect.csv", [r for e in effects for r in e])
     candidates = walkthrough_candidates(rows, to_score, kb)

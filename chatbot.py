@@ -5,7 +5,8 @@ replies is which articles retrieval handed over. Reasoning is off on both provid
 can't think its way around weak articles and hide the retrieval differences being measured.
 
 LLM_PROVIDER picks the API: "anthropic" (default, needs ANTHROPIC_API_KEY) or "openai" (needs
-OPENAI_API_KEY). CHAT_MODEL overrides the provider's default model.
+OPENAI_API_KEY). CHAT_MODEL overrides the provider's default model. PRODUCT_NAME is the product the
+chatbot supports, Wix by default.
 """
 import os
 
@@ -15,9 +16,10 @@ if LLM_PROVIDER not in DEFAULT_MODELS:
     raise SystemExit(f"LLM_PROVIDER must be one of {sorted(DEFAULT_MODELS)}, got {LLM_PROVIDER!r}")
 CHAT_MODEL = os.environ.get("CHAT_MODEL") or DEFAULT_MODELS[LLM_PROVIDER]
 ARTICLES_READ = 5
+PRODUCT_NAME = os.environ.get("PRODUCT_NAME") or "Wix"
 
 PROMPT = (
-    "You are a support agent for Wix. Answer the customer's question using only the help "
+    f"You are a support agent for {PRODUCT_NAME}. Answer the customer's question using only the help "
     "articles below. Keep the reply short and practical, under 120 words."
 )
 

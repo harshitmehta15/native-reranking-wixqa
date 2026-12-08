@@ -18,6 +18,7 @@ from types import SimpleNamespace
 os.environ["LLM_PROVIDER"] = "openai"  # the fake chatbot below is OpenAI-shaped; these win over .env
 os.environ["CHAT_MODEL"] = ""          # empty means the provider's default model
 
+import data
 import evaluate
 import walkthrough
 from metrics import first_hit, ndcg_at, percentile, recall_at, reciprocal_rank
@@ -75,7 +76,7 @@ class FakeKB:
         return [{"_id": d, "title": f"Title {d}", "contents": "x" * 400} for d in ids]
 
 
-tickets = [{"id": f"{s}:{i}", "set": s, "question": f"{s} question {i}", "needed": [f"a-{s}-{i}"]}
+tickets = [{"id": f"{s}:{i}", "set": s, "ticket": str(i), "question": f"{s} question {i}", "needed": [f"a-{s}-{i}"]}
            for s in ["expertwritten", "simulated"] for i in range(12)]
 kb = FakeKB({t["question"]: t["needed"][0] for t in tickets})
 
@@ -95,9 +96,10 @@ with tempfile.TemporaryDirectory() as out:
             (t["id"], str(n)) for t in tickets for n in (1, 2))
     with open(f"{out}/walkthrough_candidates.csv") as f:
         candidates = list(csv.DictReader(f))
-    slot = lambda name: sorted(int(c["ticket"]) for c in candidates if c["slot"] == name)
-    assert slot("hybrid") == [0, 4, 8]                      # vector misses, keyword and hybrid find
-    assert slot("paraphrase") == [1, 3, 5, 7, 9, 11]        # keyword misses, vector has it at rank 4
+    slot = lambda name: sorted((c["set"], int(c["ticket"])) for c in candidates if c["slot"] == name)
+    both_sets = lambda numbers: [(s, i) for s in ["expertwritten", "simulated"] for i in numbers]
+    assert slot("hybrid") == both_sets([0, 4, 8])                  # vector misses, keyword and hybrid find
+    assert slot("paraphrase") == both_sets([1, 3, 5, 7, 9, 11])    # keyword misses, vector has it at rank 4
     assert slot("headline") == slot("made_worse") == []
     with open(f"{out}/rerank_effect.csv") as f:
         effect = {(r["slice"], r["setup"], r["start"]): r for r in csv.DictReader(f)}
@@ -112,7 +114,7 @@ print("evaluate ok")
 # Walkthrough with a fake chatbot: ticket 0 is an exact-name ticket, so vector search misses it
 fake_chat = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
     create=lambda **kw: SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Fake reply"))]))))
-ticket = {"number": 0, "question": tickets[0]["question"], "answer": "Expert answer", "article_ids": tickets[0]["needed"]}
+ticket = {**tickets[0], "answer": "Expert answer"}
 lines = []
 with tempfile.TemporaryDirectory() as out:
     args = SimpleNamespace(setups=SETUPS, k=20, model="rerank-3", top=3, replies=True, results=out)
@@ -123,5 +125,35 @@ assert any(l.strip().startswith("Vector: needed articles at rank none") for l in
 assert any(l.strip().startswith("Hybrid + $rerank: needed articles at rank [1]") for l in lines), lines
 assert sum("Chatbot: Fake reply" in l for l in lines) == 6
 assert [r["setup"] for r in saved] == SETUPS and all(r["reply"] == "Fake reply" for r in saved)
-assert saved[0]["provider"] == "openai" and saved[0]["model"] == "gpt-6-luna" and saved[0]["ticket"] == 0
+assert saved[0]["provider"] == "openai" and saved[0]["model"] == "gpt-6-luna" and saved[0]["ticket"] == "0"
 print("walkthrough ok")
+
+# Your own data: a tickets file with string ids and no "set", which become the single set "custom"
+with tempfile.TemporaryDirectory() as out:
+    path = f"{out}/tickets.jsonl"
+    with open(path, "w") as f:
+        for i in range(12):
+            f.write(json.dumps({"id": f"T-{i}", "question": f"own question {i}", "article_ids": [f"doc-{i}"]}) + "\n")
+    own_kb = FakeKB({f"own question {i}": f"doc-{i}" for i in range(12)})
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        summaries = evaluate.main(["--tickets", path, "--out", out, "--runs", "1", "--warmup", "0"], kb=own_kb)
+    assert summaries[0]["slice"] == "custom" and summaries[0]["tickets"] == 12
+    assert "tuned on the same tickets they're scored on" in printed.getvalue()   # one set: weights are in-sample
+    assert "custom" in json.loads(open(f"{out}/weights.json").read())
+    with open(f"{out}/walkthrough_candidates.csv") as f:
+        hybrid_slot = [(c["set"], c["ticket"]) for c in csv.DictReader(f) if c["slot"] == "hybrid"]
+    assert hybrid_slot == [("custom", "T-0"), ("custom", "T-4"), ("custom", "T-8")]
+    lines = []
+    with contextlib.redirect_stdout(io.StringIO()) as shown:
+        walkthrough.main(["T-4", "--tickets", path, "--results", out], kb=own_kb)
+    assert "=== Ticket T-4 (custom) ===" in shown.getvalue()
+    assert "Vector: needed articles at rank none" in shown.getvalue()
+    with open(path, "a") as f:
+        f.write(json.dumps({"id": "T-12", "question": "no article ids"}) + "\n")
+    try:
+        data.load_tickets(path=path)
+        raise AssertionError("a ticket without article_ids should be rejected")
+    except SystemExit as e:
+        assert "line 13: missing article_ids" in str(e)
+print("own data ok")
